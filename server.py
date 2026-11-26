@@ -8,6 +8,7 @@ Zero external dependencies required (uses Python standard library).
 
 import base64
 import concurrent.futures
+import gc
 import glob
 import gzip
 import hashlib
@@ -310,25 +311,59 @@ def get_live_models_data(force=False):
 # SQLite Caches & Trajectory Statuses
 # -----------------------------------------------------------------------------
 LS_TRAJ_CACHE = {}
+LS_TRAJ_META_CACHE = {}
 LS_TRAJ_CACHE_TIME = 0
 LS_TRAJ_LOCK = threading.Lock()
 
 def get_ls_trajectory_statuses():
-    global LS_TRAJ_CACHE, LS_TRAJ_CACHE_TIME
+    global LS_TRAJ_CACHE, LS_TRAJ_META_CACHE, LS_TRAJ_CACHE_TIME
     now = time.time()
     with LS_TRAJ_LOCK:
         if LS_TRAJ_CACHE and (now - LS_TRAJ_CACHE_TIME) < 1.0:
             return LS_TRAJ_CACHE
     result = {}
+    meta = {}
     raw, _ = call_language_server_rpc("exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", {}, timeout=1.5)
     if raw and "trajectorySummaries" in raw:
         for cid, info in raw.get("trajectorySummaries", {}).items():
             result[cid] = info.get("status", "")
+            meta[cid] = {
+                "stepCount": int(info.get("stepCount") or 0),
+                "trajectoryId": info.get("trajectoryId") or "",
+            }
     with LS_TRAJ_LOCK:
         if result:
             LS_TRAJ_CACHE = result
+            LS_TRAJ_META_CACHE = meta
             LS_TRAJ_CACHE_TIME = now
         return LS_TRAJ_CACHE if not result else result
+
+def _get_tail_trajectory_steps(cid, tail_count=8):
+    """Fetch only the trailing steps of a trajectory (~30KB) instead of the entire 60MB+ history."""
+    with LS_TRAJ_LOCK:
+        meta = LS_TRAJ_META_CACHE.get(cid, {})
+    step_count = int(meta.get("stepCount") or 0)
+    traj_id = meta.get("trajectoryId") or ""
+    offset = max(0, step_count - tail_count) if step_count > 0 else 0
+
+    raw, _ = call_language_server_rpc(
+        "exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps",
+        {"cascade_id": cid, "step_offset": offset},
+        timeout=1.5,
+    )
+    if raw and isinstance(raw.get("steps"), list):
+        return raw["steps"], offset, traj_id
+
+    if step_count <= 20:
+        traj_data, _ = call_language_server_rpc(
+            "exa.language_server_pb.LanguageServerService/GetCascadeTrajectory",
+            {"cascade_id": cid},
+            timeout=1.5,
+        )
+        if traj_data:
+            traj = traj_data.get("trajectory", {})
+            return traj.get("steps", []), 0, traj.get("trajectoryId") or traj_id
+    return [], 0, traj_id
 
 def clean_user_input_text(content):
     if not content:
@@ -529,85 +564,82 @@ def get_clean_conversation(cid, client_etag=None, max_bytes=1500000):
 
     pending_interaction = None
     if is_working or ls_statuses.get(cid) == "CASCADE_RUN_STATUS_RUNNING":
-        traj_data, _ = call_language_server_rpc("exa.language_server_pb.LanguageServerService/GetCascadeTrajectory", {"cascade_id": cid}, timeout=1.5)
-        if traj_data:
-            traj = traj_data.get("trajectory", {})
-            steps = traj.get("steps", [])
-            if steps:
-                last_step = steps[-1]
-                step_status = last_step.get("status")
-                req_int = last_step.get("requestedInteraction")
-                if step_status == "CORTEX_STEP_STATUS_WAITING" or req_int:
-                    step_idx = len(steps) - 1
-                    traj_id = traj.get("trajectoryId") or last_step.get("trajectoryId") or ""
-                    int_type = "run_command"
-                    cmd_val = ""
-                    desc = ""
-                    q_options = []
-                    q_multi = False
+        steps, step_offset, traj_id = _get_tail_trajectory_steps(cid)
+        if steps:
+            last_step = steps[-1]
+            step_status = last_step.get("status")
+            req_int = last_step.get("requestedInteraction")
+            if step_status == "CORTEX_STEP_STATUS_WAITING" or req_int:
+                step_idx = step_offset + len(steps) - 1
+                traj_id = traj_id or last_step.get("trajectoryId") or ""
+                int_type = "run_command"
+                cmd_val = ""
+                desc = ""
+                q_options = []
+                q_multi = False
 
-                    if req_int and isinstance(req_int, dict):
-                        if "runCommand" in req_int:
-                            int_type = "run_command"
-                            cmd_val = req_int["runCommand"].get("commandLine") or req_int["runCommand"].get("proposedCommandLine", "")
-                        elif "filePermission" in req_int:
-                            int_type = "file_permission"
-                            cmd_val = req_int["filePermission"].get("path", "")
-                        elif "permission" in req_int:
-                            int_type = "permission"
-                            cmd_val = req_int["permission"].get("description", "")
-                        elif "askQuestion" in req_int or "question" in req_int:
-                            int_type = "ask_question"
-                            q_info = req_int.get("askQuestion") or req_int.get("question")
-                            if isinstance(q_info, dict):
-                                desc = q_info.get("question") or q_info.get("text", "")
-                                q_options = q_info.get("options", [])
-                                q_multi = bool(q_info.get("isMultiSelect") or q_info.get("is_multi_select"))
-                    elif "generic" in last_step:
-                        desc = str(last_step.get("generic"))[:200]
+                if req_int and isinstance(req_int, dict):
+                    if "runCommand" in req_int:
+                        int_type = "run_command"
+                        cmd_val = req_int["runCommand"].get("commandLine") or req_int["runCommand"].get("proposedCommandLine", "")
+                    elif "filePermission" in req_int:
+                        int_type = "file_permission"
+                        cmd_val = req_int["filePermission"].get("path", "")
+                    elif "permission" in req_int:
+                        int_type = "permission"
+                        cmd_val = req_int["permission"].get("description", "")
+                    elif "askQuestion" in req_int or "question" in req_int:
+                        int_type = "ask_question"
+                        q_info = req_int.get("askQuestion") or req_int.get("question")
+                        if isinstance(q_info, dict):
+                            desc = q_info.get("question") or q_info.get("text", "")
+                            q_options = q_info.get("options", [])
+                            q_multi = bool(q_info.get("isMultiSelect") or q_info.get("is_multi_select"))
+                elif "generic" in last_step:
+                    desc = str(last_step.get("generic"))[:200]
 
-                    # Check transcript for recent ask_question tool call
-                    tpath_check = os.path.join(BRAIN_DIR, cid, ".system_generated/logs/transcript.jsonl")
-                    if os.path.exists(tpath_check):
-                        try:
-                            with open(tpath_check, "rb") as tf:
-                                tf.seek(0, 2)
-                                sz = tf.tell()
-                                tf.seek(max(0, sz - 10000))
-                                tlines = tf.read().decode("utf-8", errors="ignore").splitlines()
-                            for tl in reversed(tlines):
-                                if not tl.strip():
-                                    continue
-                                td = json.loads(tl)
-                                if td.get("source") == "MODEL" and td.get("tool_calls"):
-                                    for tc in td["tool_calls"]:
-                                        if tc.get("name") == "ask_question" or tc.get("tool_name") == "ask_question":
-                                            int_type = "ask_question"
-                                            t_args = tc.get("args", {})
-                                            qs = t_args.get("questions")
-                                            if isinstance(qs, str):
-                                                qs = json.loads(qs)
-                                            if isinstance(qs, list) and qs:
-                                                first_q = qs[0]
-                                                desc = first_q.get("question", "")
-                                                q_options = first_q.get("options", [])
-                                                q_multi = bool(first_q.get("is_multi_select", False))
-                                            break
-                                    if int_type == "ask_question":
+                # Check transcript for recent ask_question tool call
+                tpath_check = os.path.join(BRAIN_DIR, cid, ".system_generated/logs/transcript.jsonl")
+                if os.path.exists(tpath_check):
+                    try:
+                        with open(tpath_check, "rb") as tf:
+                            tf.seek(0, 2)
+                            sz = tf.tell()
+                            tf.seek(max(0, sz - 10000))
+                            tlines = tf.read().decode("utf-8", errors="ignore").splitlines()
+                        for tl in reversed(tlines):
+                            if not tl.strip():
+                                continue
+                            td = json.loads(tl)
+                            if td.get("source") == "MODEL" and td.get("tool_calls"):
+                                for tc in td["tool_calls"]:
+                                    if tc.get("name") == "ask_question" or tc.get("tool_name") == "ask_question":
+                                        int_type = "ask_question"
+                                        t_args = tc.get("args", {})
+                                        qs = t_args.get("questions")
+                                        if isinstance(qs, str):
+                                            qs = json.loads(qs)
+                                        if isinstance(qs, list) and qs:
+                                            first_q = qs[0]
+                                            desc = first_q.get("question", "")
+                                            q_options = first_q.get("options", [])
+                                            q_multi = bool(first_q.get("is_multi_select", False))
                                         break
-                        except Exception:
-                            pass
+                                if int_type == "ask_question":
+                                    break
+                    except Exception:
+                        pass
 
-                    pending_interaction = {
-                        "step_index": step_idx,
-                        "trajectory_id": traj_id,
-                        "type": int_type,
-                        "command": cmd_val,
-                        "description": desc or cmd_val,
-                        "options": q_options,
-                        "is_multi_select": q_multi,
-                        "created_at": time.time()
-                    }
+                pending_interaction = {
+                    "step_index": step_idx,
+                    "trajectory_id": traj_id,
+                    "type": int_type,
+                    "command": cmd_val,
+                    "description": desc or cmd_val,
+                    "options": q_options,
+                    "is_multi_select": q_multi,
+                    "created_at": time.time()
+                }
 
     tpath = os.path.join(BRAIN_DIR, cid, ".system_generated/logs/transcript.jsonl")
     if not os.path.exists(tpath):
@@ -746,10 +778,14 @@ def get_clean_conversation(cid, client_etag=None, max_bytes=1500000):
             sys.stderr.write(f"Transcript Error: {e}\n")
 
         with TRANSCRIPT_CACHE_LOCK:
+            if len(TRANSCRIPT_CACHE) >= 8 and cid not in TRANSCRIPT_CACHE:
+                oldest_cid = min(TRANSCRIPT_CACHE.keys(), key=lambda k: TRANSCRIPT_CACHE[k].get("mtime", 0))
+                TRANSCRIPT_CACHE.pop(oldest_cid, None)
+                gc.collect()
             TRANSCRIPT_CACHE[cid] = {
                 "mtime": mtime,
                 "size": size,
-                "turns": parsed_turns,
+                "turns": parsed_turns[-50:],
                 "pending_tools": pending_tools,
                 "pending_thinking": pending_thinking,
                 "last_action": last_action
@@ -1300,9 +1336,9 @@ def background_session_monitor():
                     else:
                         item = RUNNING_SESSION_TRACKER[cid]
                         if not item.get("notified_waiting"):
-                            traj_data, _ = call_language_server_rpc("exa.language_server_pb.LanguageServerService/GetCascadeTrajectory", {"cascade_id": cid}, timeout=1.0)
-                            if traj_data and traj_data.get("trajectory", {}).get("steps"):
-                                last_step = traj_data["trajectory"]["steps"][-1]
+                            steps, _, _ = _get_tail_trajectory_steps(cid)
+                            if steps:
+                                last_step = steps[-1]
                                 if last_step.get("status") == "CORTEX_STEP_STATUS_WAITING" or last_step.get("requestedInteraction"):
                                     item["notified_waiting"] = True
                                     send_web_push_to_devices(
