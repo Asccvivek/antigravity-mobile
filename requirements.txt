@@ -1,0 +1,4 @@
+# Standard library only - zero required pip dependencies!
+# Optional for Web Push notifications on mobile:
+pywebpush>=1.14.0
+cryptography>=3.4.0

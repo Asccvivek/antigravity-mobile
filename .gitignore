@@ -1,0 +1,23 @@
+# Environment & Secrets
+.env
+.cloudflared.env
+*.token
+*.key
+*.pem
+*.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+
+# Local data & uploads
+uploads/
+*.db
+*.sqlite3
+logs/
+*.json
+!manifest.json
+.DS_Store
