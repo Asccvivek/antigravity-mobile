@@ -20,8 +20,28 @@ html, body {
   -moz-osx-font-smoothing: grayscale;
   margin: 0;
   padding: 0;
-  height: 100%;
-  overflow-x: hidden;
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100dvh;
+  height: var(--vvh, 100dvh);
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.app-header {
+  padding-top: env(safe-area-inset-top, 0px);
+  height: calc(3.5rem + env(safe-area-inset-top, 0px));
+}
+
+.app-footer {
+  padding-bottom: max(0.625rem, env(safe-area-inset-bottom, 0px));
+}
+
+#chatScrollArea {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 /* iOS Safari prevent zoom on focus */
@@ -52,7 +72,9 @@ html, body {
 /* Responsive Table Wrapper */
 .table-scroll-wrap {
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-x pan-y;
   margin: 0.75rem 0;
@@ -63,7 +85,7 @@ html, body {
 }
 
 .table-scroll-wrap table {
-  width: 100%;
+  width: max-content;
   min-width: 100%;
   border-collapse: collapse;
   font-size: 0.8125rem;
@@ -75,7 +97,13 @@ html, body {
   padding: 0.6rem 0.85rem;
   border-bottom: 1px solid rgba(51, 65, 85, 0.3);
   word-break: normal;
-  overflow-wrap: break-word;
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+
+.table-scroll-wrap td a {
+  word-break: normal;
+  white-space: nowrap;
 }
 
 .table-scroll-wrap th {

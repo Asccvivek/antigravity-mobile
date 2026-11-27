@@ -1951,10 +1951,12 @@ class AntigravityMobileHandler(BaseHTTPRequestHandler):
                     save_path = os.path.join(UPLOADS_DIR, f"{int(time.time()*1000)}_{safe_name}")
                     with open(save_path, "wb") as up_f:
                         up_f.write(f["content"])
-                    image_data_list.append({
-                        "name": safe_name,
-                        "data": base64.b64encode(f["content"]).decode("utf-8")
-                    })
+                    ext = os.path.splitext(safe_name)[1].lower()
+                    if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif"):
+                        image_data_list.append({
+                            "name": safe_name,
+                            "data": base64.b64encode(f["content"]).decode("utf-8")
+                        })
                     text += f"\n[Attachment: {save_path}]"
             else:
                 clen = int(self.headers.get("Content-Length", 0))

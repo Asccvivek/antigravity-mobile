@@ -13,9 +13,33 @@ let pollTimer = null;
 let sidebarData = window.__INITIAL_SIDEBAR_DATA__ || { projects: {}, conversations: [], running_sessions: [] };
 
 // -----------------------------------------------------------------------------
+// Visual Viewport Lock (Prevents iOS Safari / PWA "floating" & header clipping)
+// -----------------------------------------------------------------------------
+function syncVisualViewport() {
+  const vv = window.visualViewport;
+  const h = vv ? vv.height : window.innerHeight;
+  document.documentElement.style.setProperty('--vvh', `${Math.round(h)}px`);
+  if (window.scrollY !== 0 || window.scrollX !== 0) {
+    window.scrollTo(0, 0);
+  }
+}
+
+// -----------------------------------------------------------------------------
 // Initialization
 // -----------------------------------------------------------------------------
 document.addEventListener('DOMContentLoaded', async () => {
+  syncVisualViewport();
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncVisualViewport);
+    window.visualViewport.addEventListener('scroll', syncVisualViewport);
+  }
+  window.addEventListener('resize', syncVisualViewport);
+  const promptEl = document.getElementById('promptInput');
+  if (promptEl) {
+    promptEl.addEventListener('focus', () => setTimeout(syncVisualViewport, 80));
+    promptEl.addEventListener('blur', () => setTimeout(syncVisualViewport, 80));
+  }
+
   initUrlParams();
   renderSidebar(sidebarData);
   await loadAvailableModels();
@@ -1279,33 +1303,64 @@ async function enableMobilePushFromSettings() {
 }
 
 // -----------------------------------------------------------------------------
-// Voice Dictation (Continuous Cumulative Speech Recognition)
+// Voice Dictation + Audio Note Fallback (Works in iOS Safari & Home Screen PWA)
 // -----------------------------------------------------------------------------
 let isMicActive = false;
 let speechRecognition = null;
 let speechBaselinePrefix = '';
 let ignoreNextSpeechResults = false;
+let speechBrokenInWebview = false;
+let mediaRecorder = null;
+let mediaStream = null;
+let audioChunks = [];
+let isRecordingAudio = false;
+
+const IS_IOS_DEVICE = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const IS_STANDALONE_PWA = Boolean(window.navigator.standalone) ||
+  window.matchMedia('(display-mode: standalone)').matches;
+
+function setMicRecordingUI(active) {
+  const btn = document.getElementById('micBtn');
+  const wave = document.getElementById('micWave');
+  if (btn) {
+    if (active) {
+      btn.classList.remove('text-slate-400', 'hover:text-white');
+      btn.classList.add('bg-rose-950/80', 'text-rose-400', 'border', 'border-rose-500/50');
+    } else {
+      btn.classList.remove('bg-rose-950/80', 'text-rose-400', 'border', 'border-rose-500/50');
+      btn.classList.add('text-slate-400', 'hover:text-white');
+    }
+  }
+  if (wave) {
+    wave.classList.toggle('hidden', !active);
+  }
+}
+
+function resetMicUI() {
+  setMicRecordingUI(false);
+}
 
 function initSpeechRecognition() {
+  // Apple blocks Web Speech inside standalone iOS Home Screen PWAs
+  if (IS_IOS_DEVICE && IS_STANDALONE_PWA) {
+    speechRecognition = null;
+    return;
+  }
   if (!('webkitSpeechRecognition' in window || 'SpeechRecognition' in window)) return;
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   speechRecognition = new SR();
-  speechRecognition.continuous = true;
+  // iOS Safari drops / hangs when continuous = true
+  speechRecognition.continuous = !IS_IOS_DEVICE;
   speechRecognition.interimResults = true;
-  speechRecognition.lang = 'en-US';
+  speechRecognition.lang = navigator.language || 'en-US';
 
   speechRecognition.onstart = () => {
     isMicActive = true;
     ignoreNextSpeechResults = false;
     const input = document.getElementById('promptInput');
     speechBaselinePrefix = (input && input.value) ? input.value.trim() : '';
-    const btn = document.getElementById('micBtn');
-    if (btn) {
-      btn.classList.remove('text-slate-400', 'hover:text-white');
-      btn.classList.add('bg-rose-950/80', 'text-rose-400', 'border', 'border-rose-500/50');
-    }
-    const wave = document.getElementById('micWave');
-    if (wave) wave.classList.remove('hidden');
+    setMicRecordingUI(true);
   };
 
   speechRecognition.onresult = (e) => {
@@ -1331,12 +1386,18 @@ function initSpeechRecognition() {
   };
 
   speechRecognition.onerror = (e) => {
-    if (e.error !== 'no-speech') {
-      isMicActive = false;
-      resetMicUI();
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-        showVoiceHelpToast();
-      }
+    const err = e && e.error ? e.error : 'unknown';
+    if (err === 'no-speech') return;
+    isMicActive = false;
+    resetMicUI();
+    if (err === 'service-not-allowed' || err === 'language-not-supported' || err === 'audio-capture') {
+      speechBrokenInWebview = true;
+      showToast('Live dictation blocked by browser — switching to voice note recording...', 'info');
+      startAudioNoteRecording();
+    } else if (err === 'not-allowed') {
+      showToast('Microphone permission denied. Allow Microphone access in Safari/iOS Settings.', 'warning');
+    } else if (err !== 'aborted') {
+      showToast(`Voice error (${err}). Use your keyboard mic or tap mic again for voice note.`, 'warning');
     }
   };
 
@@ -1356,28 +1417,98 @@ function initSpeechRecognition() {
   };
 }
 
-function resetMicUI() {
-  const btn = document.getElementById('micBtn');
-  if (btn) {
-    btn.classList.remove('bg-rose-950/80', 'text-rose-400', 'border', 'border-rose-500/50');
-    btn.classList.add('text-slate-400', 'hover:text-white');
+async function startAudioNoteRecording() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+    showVoiceHelpToast();
+    return;
   }
-  const wave = document.getElementById('micWave');
-  if (wave) wave.classList.add('hidden');
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mimeCandidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'];
+    const chosenMime = mimeCandidates.find(m => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || '';
+    mediaRecorder = chosenMime ? new MediaRecorder(mediaStream, { mimeType: chosenMime }) : new MediaRecorder(mediaStream);
+    audioChunks = [];
+    isRecordingAudio = true;
+    setMicRecordingUI(true);
+    showToast('🎙️ Recording voice message... tap mic again to send', 'info');
+
+    mediaRecorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
+    };
+
+    mediaRecorder.onstop = async () => {
+      const mimeType = (mediaRecorder && mediaRecorder.mimeType) || chosenMime || 'audio/mp4';
+      const ext = mimeType.includes('webm') ? 'webm' : 'm4a';
+      const blob = new Blob(audioChunks, { type: mimeType });
+      audioChunks = [];
+      isRecordingAudio = false;
+      resetMicUI();
+      if (mediaStream) {
+        mediaStream.getTracks().forEach(t => t.stop());
+        mediaStream = null;
+      }
+      if (!blob.size || !currentCid) return;
+
+      const input = document.getElementById('promptInput');
+      const typedText = input ? input.value.trim() : '';
+      const fd = new FormData();
+      fd.append('cid', currentCid);
+      fd.append('text', typedText || 'Please listen to my attached voice message and respond.');
+      if (currentModel) fd.append('model', currentModel);
+      fd.append('file', blob, `voice_note.${ext}`);
+
+      showToast('Sending voice message...', 'info');
+      try {
+        const res = await fetch('/api/send_message', { method: 'POST', body: fd });
+        if (res.ok) {
+          if (input) {
+            input.value = '';
+            input.style.height = 'auto';
+          }
+          isSessionWorking = true;
+          setTimeout(() => fetchMessages(true), 300);
+          showToast('Voice message sent!', 'info');
+        } else {
+          showToast('Failed to send voice message.', 'error');
+        }
+      } catch (err) {
+        showToast('Network error sending voice message.', 'error');
+      }
+    };
+
+    mediaRecorder.start();
+  } catch (err) {
+    isRecordingAudio = false;
+    resetMicUI();
+    showVoiceHelpToast();
+  }
+}
+
+function stopAudioNoteRecording() {
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    try { mediaRecorder.stop(); } catch (e) {}
+  } else {
+    isRecordingAudio = false;
+    resetMicUI();
+  }
 }
 
 function showVoiceHelpToast() {
   const input = document.getElementById('promptInput');
   if (input) input.focus();
-  showToast('Tap the mic on your phone keyboard for instant iOS/Android dictation!', 'info');
+  showToast('Allow Microphone permission or use the mic key on your phone keyboard.', 'warning');
 }
 
 function toggleSpeech() {
-  if (!speechRecognition) {
+  if (isRecordingAudio) {
+    stopAudioNoteRecording();
+    return;
+  }
+  if (!speechRecognition && !speechBrokenInWebview) {
     initSpeechRecognition();
   }
-  if (!speechRecognition) {
-    showVoiceHelpToast();
+  if (!speechRecognition || speechBrokenInWebview) {
+    startAudioNoteRecording();
     return;
   }
   if (isMicActive) {
@@ -1391,7 +1522,8 @@ function toggleSpeech() {
       speechBaselinePrefix = (input && input.value) ? input.value.trim() : '';
       speechRecognition.start();
     } catch (e) {
-      showVoiceHelpToast();
+      speechBrokenInWebview = true;
+      startAudioNoteRecording();
     }
   }
 }
@@ -1399,6 +1531,18 @@ function toggleSpeech() {
 function abortSpeechBeforeSend() {
   ignoreNextSpeechResults = true;
   speechBaselinePrefix = '';
+  if (isRecordingAudio) {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.onstop = null;
+      try { mediaRecorder.stop(); } catch (e) {}
+    }
+    if (mediaStream) {
+      mediaStream.getTracks().forEach(t => t.stop());
+      mediaStream = null;
+    }
+    isRecordingAudio = false;
+    resetMicUI();
+  }
   if (speechRecognition) {
     isMicActive = false;
     try { speechRecognition.abort(); } catch (e) {}
