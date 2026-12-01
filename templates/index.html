@@ -9,7 +9,7 @@
   <title>Antigravity Mobile</title>
   <link rel="icon" type="image/png" href="/static/icon-192.png">
   <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/static/css/app.css?v=1.1.2">
+  <link rel="stylesheet" href="/static/css/app.css?v=1.1.3">
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="/static/js/purify.min.js"></script>
   <script src="/static/js/marked.min.js"></script>
@@ -137,18 +137,30 @@
       </button>
     </div>
 
-    <!-- Quick Action: New Session & Settings -->
+    <!-- Quick Action: New Session, New Folder & Settings -->
     <div class="p-3 border-b border-slate-800/60 space-y-2">
-      <button 
-        type="button" 
-        onclick="createNewSessionPrompt()"
-        class="w-full py-2 px-3 bg-sky-600 hover:bg-sky-500 active:bg-sky-700 text-white rounded-xl text-xs font-semibold flex items-center justify-center space-x-2 transition shadow-md shadow-sky-950/40"
-      >
-        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
-        </svg>
-        <span>New Conversation</span>
-      </button>
+      <div class="grid grid-cols-2 gap-2">
+        <button 
+          type="button" 
+          onclick="toggleSidebar(false); openNewSessionModal();"
+          class="py-2 px-2.5 bg-sky-600 hover:bg-sky-500 active:bg-sky-700 text-white rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition shadow-md shadow-sky-950/40"
+        >
+          <svg class="w-3.5 h-3.5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
+          </svg>
+          <span>New Chat</span>
+        </button>
+        <button 
+          type="button" 
+          onclick="toggleSidebar(false); openNewFolderModal();"
+          class="py-2 px-2.5 bg-amber-500/15 hover:bg-amber-500/25 active:bg-amber-500/30 border border-amber-500/40 text-amber-200 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition"
+        >
+          <svg class="w-3.5 h-3.5 text-amber-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 13h6m-3-3v6m-9 1V7a2 2 0 012-2h6l2 2h6a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/>
+          </svg>
+          <span>New Folder</span>
+        </button>
+      </div>
       <button
         type="button"
         onclick="toggleSidebar(false); openSettingsModal();"
@@ -340,6 +352,54 @@
     </div>
   </div>
 
-  <script src="/static/js/app.js?v=1.1.2"></script>
+  <!-- New Folder Modal -->
+  <div id="newFolderModal" class="fixed inset-0 bg-black/70 backdrop-blur-xs z-50 hidden flex items-center justify-center p-4" onclick="closeNewFolderModal(event)">
+    <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-4 shadow-2xl space-y-3" onclick="event.stopPropagation()">
+      <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+        <h3 class="text-sm font-bold text-white">Add Project Folder</h3>
+        <button type="button" onclick="closeNewFolderModal()" class="text-slate-400 hover:text-white text-lg leading-none px-1">&times;</button>
+      </div>
+      <div class="space-y-2.5 text-xs">
+        <div>
+          <label class="block text-[11px] font-semibold text-slate-300 mb-1">Folder Name</label>
+          <input id="newFolderNameInput" type="text" placeholder="e.g. Clay or MyApp" class="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-sky-500">
+        </div>
+        <div>
+          <label class="block text-[11px] font-semibold text-slate-300 mb-1">Mac Path <span class="text-slate-500 font-normal">(optional)</span></label>
+          <input id="newFolderPathInput" type="text" placeholder="~/Documents/FolderName" class="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-slate-200 placeholder-slate-500 font-mono text-[11px] focus:outline-none focus:border-sky-500">
+        </div>
+      </div>
+      <div class="flex justify-end space-x-2 pt-1">
+        <button type="button" onclick="closeNewFolderModal()" class="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs">Cancel</button>
+        <button type="button" onclick="submitNewFolder()" id="btnCreateFolder" class="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs">Create Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Conversation Modal -->
+  <div id="newChatModal" class="fixed inset-0 bg-black/70 backdrop-blur-xs z-50 hidden flex items-center justify-center p-4" onclick="closeNewSessionModal(event)">
+    <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-4 shadow-2xl space-y-3" onclick="event.stopPropagation()">
+      <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+        <h3 class="text-sm font-bold text-white">New Conversation</h3>
+        <button type="button" onclick="closeNewSessionModal()" class="text-slate-400 hover:text-white text-lg leading-none px-1">&times;</button>
+      </div>
+      <div class="space-y-2.5 text-xs">
+        <div>
+          <label class="block text-[11px] font-semibold text-slate-300 mb-1">Project Folder</label>
+          <select id="newChatProjectSelect" class="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white focus:outline-none focus:border-sky-500"></select>
+        </div>
+        <div>
+          <label class="block text-[11px] font-semibold text-slate-300 mb-1">Initial Prompt / Title</label>
+          <textarea id="newChatPromptInput" rows="2" placeholder="What would you like Antigravity to work on?" class="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 resize-none"></textarea>
+        </div>
+      </div>
+      <div class="flex justify-end space-x-2 pt-1">
+        <button type="button" onclick="closeNewSessionModal()" class="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs">Cancel</button>
+        <button type="button" onclick="submitNewSession()" id="btnCreateChat" class="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs">Start Chat</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/app.js?v=1.1.3"></script>
 </body>
 </html>

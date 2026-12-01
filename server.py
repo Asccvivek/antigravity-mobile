@@ -27,8 +27,10 @@ import time
 import urllib.request
 import urllib.error
 import urllib.parse
+import uuid
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 # -----------------------------------------------------------------------------
@@ -1232,10 +1234,94 @@ def update_antigravity_settings(updates):
 
     return True, "ok"
 
-def create_native_conversation(title="New Conversation", initial_prompt="Hello Antigravity"):
+def create_antigravity_project(name, folder_path=""):
+    clean_name = re.sub(r"[\\/\x00]+", " ", str(name or "")).strip()[:80]
+    if not clean_name:
+        return None, "Folder name is required"
+
+    if folder_path and str(folder_path).strip():
+        expanded = os.path.realpath(os.path.expanduser(str(folder_path).strip()))
+        if not expanded.startswith(os.path.realpath(HOME_DIR)):
+            return None, "Folder path must be inside your home directory"
+        target_dir = expanded
+    else:
+        base_dir = os.path.join(HOME_DIR, "Documents")
+        rpc_dir, _ = call_language_server_rpc("exa.language_server_pb.LanguageServerService/GetDefaultProjectDir", {}, timeout=1.5)
+        if rpc_dir and rpc_dir.get("defaultProjectDirUri", "").startswith("file://"):
+            parsed_uri = urllib.parse.unquote(rpc_dir["defaultProjectDirUri"][7:])
+            if parsed_uri and parsed_uri.startswith(HOME_DIR):
+                base_dir = parsed_uri
+        safe_folder = re.sub(r"[^A-Za-z0-9._ -]+", "_", clean_name).strip() or "NewProject"
+        target_dir = os.path.join(base_dir, safe_folder)
+
+    for pat in BLOCKED_PATH_PATTERNS:
+        if pat.search(target_dir):
+            return None, "Disallowed target directory"
+
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        os.makedirs(CONFIG_PROJECTS_DIR, exist_ok=True)
+    except Exception as e:
+        return None, f"Failed creating folder: {e}"
+
+    pid = str(uuid.uuid4())
+    folder_uri = Path(target_dir).resolve().as_uri()
+    proj_obj = {
+        "id": pid,
+        "name": clean_name,
+        "projectResources": {
+            "resources": [
+                {"folderUri": folder_uri}
+            ]
+        },
+        "permissionGrants": {"v2Migrated": True},
+        "settings": {},
+        "isWorkspaceOnly": False,
+    }
+
+    try:
+        call_language_server_rpc("exa.language_server_pb.LanguageServerService/CreateProject", {"project": proj_obj}, timeout=2.5)
+    except Exception:
+        pass
+
+    pfile = os.path.join(CONFIG_PROJECTS_DIR, f"{pid}.json")
+    if not os.path.exists(pfile):
+        try:
+            tmp = pfile + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(proj_obj, f, indent=2)
+            os.replace(tmp, pfile)
+        except Exception as e:
+            return None, f"Failed saving project config: {e}"
+
+    return {"id": pid, "name": clean_name, "folder_path": target_dir, "folder_uri": folder_uri}, None
+
+def create_native_conversation(title="New Conversation", initial_prompt="Hello Antigravity", project_id=""):
+    prompt_text = (initial_prompt or "").strip() or (title or "").strip() or "Hello Antigravity"
+    if project_id and project_id != "direct" and UUID_RE.match(str(project_id)):
+        pfile = os.path.join(CONFIG_PROJECTS_DIR, f"{project_id}.json")
+        workspace_uris = []
+        if os.path.exists(pfile):
+            try:
+                with open(pfile, "r", encoding="utf-8") as f:
+                    pdata = json.load(f)
+                for res in pdata.get("projectResources", {}).get("resources", []):
+                    if res.get("folderUri"):
+                        workspace_uris.append(res["folderUri"])
+            except Exception:
+                pass
+        if workspace_uris:
+            payload = {
+                "workspace_uris": workspace_uris,
+                "items": [{"text": prompt_text}],
+            }
+            raw, err = call_language_server_rpc("exa.language_server_pb.LanguageServerService/StartCascade", payload, timeout=6)
+            if raw and (raw.get("cascadeId") or raw.get("cascade_id")):
+                return raw.get("cascadeId") or raw.get("cascade_id")
+
     if os.path.exists(AGENTAPI_BIN):
         try:
-            cmd = [AGENTAPI_BIN, "new-conversation", f"--title={title}", initial_prompt]
+            cmd = [AGENTAPI_BIN, "new-conversation", f"--title={title}", prompt_text]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
             if res.returncode == 0:
                 parsed = json.loads(res.stdout)
@@ -1517,6 +1603,7 @@ def get_sidebar_data():
 
     return {
         "projects": projects,
+        "project_ids": {pname: pid for pid, pname in projects_map.items()},
         "conversations": conversations,
         "running_sessions": running_sessions,
         "completed_notifications": recent_notifs,
@@ -1957,6 +2044,21 @@ class AntigravityMobileHandler(BaseHTTPRequestHandler):
                             "name": safe_name,
                             "data": base64.b64encode(f["content"]).decode("utf-8")
                         })
+                    elif ext in (".m4a", ".mp4", ".aac") and os.path.exists("/usr/bin/afconvert"):
+                        wav_path = os.path.splitext(save_path)[0] + ".wav"
+                        try:
+                            conv = subprocess.run(
+                                ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", save_path, wav_path],
+                                capture_output=True, timeout=10
+                            )
+                            if conv.returncode == 0 and os.path.exists(wav_path):
+                                try:
+                                    os.remove(save_path)
+                                except Exception:
+                                    pass
+                                save_path = wav_path
+                        except Exception:
+                            pass
                     text += f"\n[Attachment: {save_path}]"
             else:
                 clen = int(self.headers.get("Content-Length", 0))
@@ -1988,14 +2090,27 @@ class AntigravityMobileHandler(BaseHTTPRequestHandler):
             self.send_response_data({"status": "dispatched" if ok else "failed"}, status=200 if ok else 500)
             return
 
+        if parsed.path == "/api/new_project":
+            clen = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(clen).decode("utf-8")) if clen > 0 else {}
+            name = body.get("name", "")
+            folder_path = body.get("folder_path", "")
+            proj, err = create_antigravity_project(name=name, folder_path=folder_path)
+            if err:
+                self.send_response_data({"status": "error", "error": err}, status=400)
+                return
+            self.send_response_data({"status": "ok", "project": proj, "sidebar": get_sidebar_data()})
+            return
+
         if parsed.path == "/api/new_session":
             clen = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(clen).decode("utf-8"))
             title = body.get("title", "New Conversation")
             initial_prompt = body.get("prompt", "Hello Antigravity")
-            new_cid = create_native_conversation(title=title, initial_prompt=initial_prompt)
+            project_id = body.get("project_id", "")
+            new_cid = create_native_conversation(title=title, initial_prompt=initial_prompt, project_id=project_id)
             if new_cid:
-                self.send_response_data({"status": "ok", "cid": new_cid})
+                self.send_response_data({"status": "ok", "cid": new_cid, "sidebar": get_sidebar_data()})
                 return
             self.send_error(500, "Failed to create conversation")
             return

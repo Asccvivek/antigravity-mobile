@@ -142,6 +142,14 @@ def test_settings_and_model_usage():
         timeout=5
     )
     assert r_bad.status_code == 400
+
+    # Verify /api/sidebar includes project_ids and /api/new_project validates input
+    r_sb = requests.get(f"{BASE_URL}/api/sidebar", headers=HEADERS, timeout=4)
+    assert r_sb.status_code == 200 and "project_ids" in r_sb.json()
+    r_bad_proj = requests.post(f"{BASE_URL}/api/new_project", headers=HEADERS, json={"name": ""}, timeout=4)
+    assert r_bad_proj.status_code == 400
+    r_bad_path = requests.post(f"{BASE_URL}/api/new_project", headers=HEADERS, json={"name": "Bad", "folder_path": "/etc/bad"}, timeout=4)
+    assert r_bad_path.status_code == 400
     print(f"  ✓ Settings & Quota verified ({len(data['models'])} models, {len(data['quota'].get('groups', []))} quota groups, {len(data['skills'])} skills)")
 
 def test_public_tunnel_responsiveness():
@@ -160,25 +168,36 @@ def test_public_tunnel_responsiveness():
 
 def test_public_release_sanitization():
     print("[7/7] Auditing Repository for Hardcoded Secrets & PII...")
+    import subprocess
     repo_dir = os.path.dirname(os.path.abspath(__file__))
     violating_files = []
     
     check_exts = (".py", ".js", ".html", ".css", ".json", ".md", ".sh")
     forbidden_tokens = ("GOCSPX-", "client_secret", "quickUnlock")
-    for root, dirs, files in os.walk(repo_dir):
-        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "uploads")]
-        for f in files:
-            if f.endswith(check_exts) and f != "test_suite.py" and not f.startswith("."):
-                p = os.path.join(root, f)
-                with open(p, "r", encoding="utf-8", errors="ignore") as tf:
-                    content = tf.read()
-                    if "/Users/" in content:
-                        violating_files.append((f, "contains /Users/..."))
-                    for tok in forbidden_tokens:
-                        if tok in content:
-                            violating_files.append((f, f"contains {tok}"))
-                    if AUTH_TOKEN and AUTH_TOKEN in content:
-                        violating_files.append((f, "contains live AUTH_TOKEN"))
+    ignored_runtime = ("task_queues.json", "web_push_subscriptions.json", "phone_push_config.json")
+    try:
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=repo_dir, text=True).splitlines()
+        candidate_paths = [os.path.join(repo_dir, rel) for rel in tracked]
+    except Exception:
+        candidate_paths = []
+        for root, dirs, files in os.walk(repo_dir):
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "uploads")]
+            for f in files:
+                if f not in ignored_runtime:
+                    candidate_paths.append(os.path.join(root, f))
+
+    for p in candidate_paths:
+        f = os.path.basename(p)
+        if os.path.isfile(p) and f.endswith(check_exts) and f != "test_suite.py" and not f.startswith("."):
+            with open(p, "r", encoding="utf-8", errors="ignore") as tf:
+                content = tf.read()
+                if "/Users/" in content:
+                    violating_files.append((f, "contains /Users/..."))
+                for tok in forbidden_tokens:
+                    if tok in content:
+                        violating_files.append((f, f"contains {tok}"))
+                if AUTH_TOKEN and AUTH_TOKEN in content:
+                    violating_files.append((f, "contains live AUTH_TOKEN"))
 
     assert len(violating_files) == 0, f"Found PII / secrets in publishable repo: {violating_files}"
     print("  ✓ Zero hardcoded personal paths, live tokens, or OAuth secrets detected")

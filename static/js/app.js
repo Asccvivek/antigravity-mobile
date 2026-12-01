@@ -42,10 +42,22 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   initUrlParams();
   renderSidebar(sidebarData);
+  fetchSidebar();
   await loadAvailableModels();
   await loadPermissionPreset();
   registerServiceWorker();
   startSyncLoop();
+
+  // Refresh sidebar & messages whenever iOS Home Screen PWA resumes from background
+  const refreshOnResume = () => {
+    if (!document.hidden) {
+      fetchSidebar();
+      if (currentCid) fetchMessages(false);
+    }
+  };
+  document.addEventListener('visibilitychange', refreshOnResume);
+  window.addEventListener('focus', refreshOnResume);
+  window.addEventListener('pageshow', refreshOnResume);
 });
 
 function initUrlParams() {
@@ -88,6 +100,7 @@ function toggleSidebar(open) {
   if (open) {
     sidebar.classList.remove('-translate-x-full');
     backdrop.classList.remove('hidden');
+    fetchSidebar();
   } else {
     sidebar.classList.add('-translate-x-full');
     backdrop.classList.add('hidden');
@@ -121,12 +134,23 @@ function renderSidebar(data) {
         ${folderIcon}
         <span class="truncate ${isDirect ? 'text-sky-300' : 'text-slate-200'}">${escapeHtml(pname)}</span>
       </div>
-      <span class="text-[10px] px-1.5 py-0.5 rounded-full ${isDirect ? 'bg-sky-950 text-sky-400 border border-sky-800/60' : 'bg-slate-800 text-slate-400'} font-mono">${convs.length}</span>
+      <div class="flex items-center space-x-1.5 flex-shrink-0">
+        <button type="button" data-pname="${escapeHtml(pname)}" onclick="event.stopPropagation(); toggleSidebar(false); openNewSessionModal(this.dataset.pname);" class="w-5 h-5 rounded-md bg-slate-800 hover:bg-sky-600 text-slate-300 hover:text-white flex items-center justify-center text-xs font-bold transition" title="New chat in this folder">+</button>
+        <span class="text-[10px] px-1.5 py-0.5 rounded-full ${isDirect ? 'bg-sky-950 text-sky-400 border border-sky-800/60' : 'bg-slate-800 text-slate-400'} font-mono">${convs.length}</span>
+      </div>
     `;
     pGroup.appendChild(header);
 
     const itemsBox = document.createElement('div');
     itemsBox.className = 'divide-y divide-slate-800/50';
+
+    if (convs.length === 0 && !isDirect) {
+      const emptyRow = document.createElement('div');
+      emptyRow.className = 'p-2.5 text-[11px] text-slate-500 hover:text-sky-300 hover:bg-slate-800/40 cursor-pointer transition flex items-center justify-between';
+      emptyRow.onclick = () => { toggleSidebar(false); openNewSessionModal(pname); };
+      emptyRow.innerHTML = `<span>No chats yet &mdash; start one</span><span class="text-sky-400">+</span>`;
+      itemsBox.appendChild(emptyRow);
+    }
 
     convs.forEach(c => {
       if (c.id === currentCid) {
@@ -206,12 +230,18 @@ function selectSession(cid) {
 // -----------------------------------------------------------------------------
 // Live Messages & Polling Loop
 // -----------------------------------------------------------------------------
+let sidebarPollTick = 0;
+
 function startSyncLoop() {
   if (pollTimer) clearTimeout(pollTimer);
 
   const poll = async () => {
-    if (currentCid && !document.hidden) {
-      await fetchMessages(false);
+    if (!document.hidden) {
+      if (currentCid) await fetchMessages(false);
+      sidebarPollTick += 1;
+      if (sidebarPollTick % 4 === 0) {
+        await fetchSidebar();
+      }
     }
     const delay = isSessionWorking || pendingInteraction ? 1200 : (document.hidden ? 10000 : 4000);
     pollTimer = setTimeout(poll, delay);
@@ -792,30 +822,136 @@ async function sendMessage() {
 }
 
 // -----------------------------------------------------------------------------
-// New Session Dialog
+// New Folder & New Conversation Modals
 // -----------------------------------------------------------------------------
-async function createNewSessionPrompt() {
-  const title = prompt('Enter a title for the new conversation:');
-  if (!title || !title.trim()) return;
+function openNewFolderModal() {
+  const modal = document.getElementById('newFolderModal');
+  const nameIn = document.getElementById('newFolderNameInput');
+  const pathIn = document.getElementById('newFolderPathInput');
+  if (nameIn) nameIn.value = '';
+  if (pathIn) pathIn.value = '';
+  if (modal) modal.classList.remove('hidden');
+  if (nameIn) setTimeout(() => nameIn.focus(), 50);
+}
 
+function closeNewFolderModal() {
+  const modal = document.getElementById('newFolderModal');
+  if (modal) modal.classList.add('hidden');
+}
+
+async function submitNewFolder() {
+  const nameIn = document.getElementById('newFolderNameInput');
+  const pathIn = document.getElementById('newFolderPathInput');
+  const btn = document.getElementById('btnCreateFolder');
+  const name = (nameIn ? nameIn.value : '').trim();
+  const folder_path = (pathIn ? pathIn.value : '').trim();
+  if (!name) {
+    showToast('Please enter a folder name.', 'warning');
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Creating...';
+  }
   try {
-    showToast('Creating new session...', 'info');
+    const res = await fetch('/api/new_project', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, folder_path })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.error || 'Failed to create folder.', 'error');
+      return;
+    }
+    if (data.sidebar) renderSidebar(data.sidebar);
+    else await fetchSidebar();
+    closeNewFolderModal();
+    showToast(`Folder "${name}" added!`, 'info');
+    openNewSessionModal(name);
+  } catch (e) {
+    showToast('Network error creating folder.', 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Create Folder';
+    }
+  }
+}
+
+function openNewSessionModal(preselectFolder = '') {
+  const modal = document.getElementById('newChatModal');
+  const sel = document.getElementById('newChatProjectSelect');
+  const promptIn = document.getElementById('newChatPromptInput');
+  if (sel) {
+    const projIds = (sidebarData && sidebarData.project_ids) || {};
+    const projNames = Object.keys((sidebarData && sidebarData.projects) || {});
+    let opts = `<option value="direct">Direct Conversations</option>`;
+    for (const pname of projNames) {
+      if (pname === 'Direct Conversations') continue;
+      const pid = projIds[pname] || '';
+      if (pid) {
+        opts += `<option value="${escapeHtml(pid)}" data-pname="${escapeHtml(pname)}">${escapeHtml(pname)}</option>`;
+      }
+    }
+    sel.innerHTML = opts;
+    if (preselectFolder && preselectFolder !== 'Direct Conversations' && projIds[preselectFolder]) {
+      sel.value = projIds[preselectFolder];
+    }
+  }
+  if (promptIn) promptIn.value = '';
+  if (modal) modal.classList.remove('hidden');
+  if (promptIn) setTimeout(() => promptIn.focus(), 50);
+}
+
+function closeNewSessionModal() {
+  const modal = document.getElementById('newChatModal');
+  if (modal) modal.classList.add('hidden');
+}
+
+async function submitNewSession() {
+  const sel = document.getElementById('newChatProjectSelect');
+  const promptIn = document.getElementById('newChatPromptInput');
+  const btn = document.getElementById('btnCreateChat');
+  const project_id = sel ? sel.value : 'direct';
+  const promptText = (promptIn ? promptIn.value : '').trim();
+  if (!promptText) {
+    showToast('Please enter an initial prompt or title.', 'warning');
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Starting...';
+  }
+  try {
+    const title = promptText.slice(0, 60);
     const res = await fetch('/api/new_session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: title.trim() })
+      body: JSON.stringify({ title, prompt: promptText, project_id })
     });
     const data = await res.json();
     if (res.ok && data.cid) {
-      showToast('Session created!', 'info');
+      closeNewSessionModal();
+      if (data.sidebar) renderSidebar(data.sidebar);
+      else await fetchSidebar();
       selectSession(data.cid);
-      fetchSidebar();
+      showToast('Conversation started!', 'info');
     } else {
-      showToast('Failed to create session.', 'error');
+      showToast('Failed to start conversation.', 'error');
     }
   } catch (e) {
-    showToast('Network error creating session.', 'error');
+    showToast('Network error starting conversation.', 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Start Chat';
+    }
   }
+}
+
+async function createNewSessionPrompt() {
+  openNewSessionModal();
 }
 
 // -----------------------------------------------------------------------------
